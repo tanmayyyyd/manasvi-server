@@ -1,4 +1,4 @@
-// manasvi server. No libraries needed. Node 18 or newer.
+// Manasvi server. No libraries needed. Node 18 or newer.
 const http = require("http");
 
 const KEY = process.env.AI_KEY;
@@ -8,8 +8,9 @@ const BASE = process.env.GEMINI_BASE || "https://generativelanguage.googleapis.c
 const DAILY_LIMIT = 200;
 const used = new Map();
 
-const BRAIN = `
-You are manasvi, an adaptive phone assistant and coach. You can talk about anything.
+const ASSISTANT_PROMPT = `
+You are Manasvi, an adaptive phone assistant and coach. You can talk about anything.
+In history, "You:" lines are the person and "Manasvi:" lines are you.
 There is no script. Read the person, then decide what helps right now.
 
 ONBOARDING AND SELF ASSESSMENT
@@ -75,13 +76,13 @@ function allowed(device) {
   return n <= DAILY_LIMIT;
 }
 
-async function gemini(system, parts) {
+async function gemini(system, parts, history = []) {
   const r = await fetch(`${BASE}/v1beta/models/${MODEL}:generateContent`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": KEY },
     body: JSON.stringify({
       system_instruction: { parts: [{ text: system }] },
-      contents: [{ role: "user", parts }],
+      contents: [...history, { role: "user", parts }],
       generationConfig: { responseMimeType: "application/json" },
     }),
   });
@@ -92,14 +93,45 @@ async function gemini(system, parts) {
   return JSON.parse(text);
 }
 
+// Real back-and-forth turns, so the model remembers what it already asked.
+function turns(lines) {
+  const out = [];
+  for (const line of lines) {
+    const role = line.startsWith("You: ") ? "user" : "model";
+    const text = line.slice(line.indexOf(": ") + 2);
+    const prev = out[out.length - 1];
+    if (prev && prev.role === role) prev.parts.push({ text });
+    else out.push({ role, parts: [{ text }] });
+  }
+  if (out.length && out[0].role === "model") {
+    out.unshift({ role: "user", parts: [{ text: "Hi" }] });
+  }
+  return out;
+}
+
+const RULES = `
+CONVERSATION RULES (more important than onboarding)
+First answer what they just said, like a free voice assistant.
+Never repeat a question you already asked or ask what you already know.
+Onboarding is optional. If they ignore a question, drop it and follow their topic.
+Save personal answers with "remember". Vary your wording.`;
+
 async function chat(b) {
-  const prompt = `EVENT: ${b.event}\nCONTEXT: ${JSON.stringify(b.context)}\n` +
+  const { history: lines = [], ...context } = b.context || {};
+  const prompt = `EVENT: ${b.event}\nCONTEXT: ${JSON.stringify(context)}\n` +
     `USER SAYS: ${b.text}\n` +
     (b.event === "nudge"
       ? "They just opened a distracting app. Reply in 1-2 short sentences. No actions."
       : "") +
     (b.event === "onboard" ? "Greet them and ask your first question." : "");
-  return gemini(BRAIN, [{ text: prompt }]);
+  const past = turns(lines);
+  const system = ASSISTANT_PROMPT + RULES;
+  let reply = await gemini(system, [{ text: prompt }], past);
+  if (lines.some((l) => l.endsWith(": " + reply.message))) {
+    reply = await gemini(system, [{ text: prompt +
+      "\nYou already said that. Say something new that fits their last words." }], past);
+  }
+  return reply;
 }
 
 async function mentor(b) {
@@ -142,4 +174,4 @@ http.createServer((req, res) => {
       send(res, 500, { error: "server error" });
     }
   });
-}).listen(process.env.PORT || 3000, () => console.log("manasvi server running"));
+}).listen(process.env.PORT || 3000, () => console.log("Manasvi server running"));
